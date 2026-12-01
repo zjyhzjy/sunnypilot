@@ -13,6 +13,7 @@ ButtonType = structs.CarState.ButtonEvent.Type
 FSC_SETTLE_FRAMES = int(CarControllerParams.FSC_SETTLE_T / DT_CTRL)
 STOCK_RADAR_ALIVE_FRAMES = int(CarControllerParams.STOCK_RADAR_ALIVE_T / DT_CTRL)
 STOCK_RADAR_GUARD_FRAMES = round(CarControllerParams.STOCK_RADAR_GUARD_T / DT_CTRL)
+STOCK_RADAR_ACK_GUARD_FRAMES = round(CarControllerParams.STOCK_RADAR_ACK_GUARD_T / DT_CTRL)
 CAM_LANEINFO_FRESH_FRAMES = int(CarControllerParams.CAM_LANEINFO_FRESH_T / DT_CTRL)
 LKAS_REARM_FRAMES = round(CarControllerParams.LKAS_REARM_T / DT_CTRL)
 LKAS_REARM_FAULT_FRAMES = round(CarControllerParams.LKAS_REARM_FAULT_T / DT_CTRL)
@@ -101,6 +102,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.cam_laneinfo_stale_frames = CAM_LANEINFO_FRESH_FRAMES
     self.cam_empty_seen = False
     self.radar_session_refused = False
+    # The radar acknowledged this episode's programming request: it is in its bootloader.
+    self.radar_programming_acked = False
     self.fsc_settled_frames = 0
     # The body ECU owns the standstill brake hold.
     self.body_hold = False
@@ -119,8 +122,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
 
   @property
   def stock_radar_gone(self) -> bool:
-    # This silence duration establishes radar ownership rather than a dropped frame.
-    return self.radar_bus_healthy and self.stock_radar_silent_frames >= STOCK_RADAR_GUARD_FRAMES
+    # This silence duration establishes radar ownership rather than a dropped frame. A radar
+    # that acknowledged our programming request has left its application, so a shorter one does.
+    guard = STOCK_RADAR_ACK_GUARD_FRAMES if self.radar_programming_acked else STOCK_RADAR_GUARD_FRAMES
+    return self.radar_bus_healthy and self.stock_radar_silent_frames >= guard
 
   def update_lkas_arming(self, lkas_setting_invalid: bool) -> None:
     # Armed on the setting's return (self.lkas_setting_invalid is still last frame's) until the EPS
@@ -272,6 +277,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       if len(cp.vl_all["CRZ_INFO"]["CTR"]) > 0:
         self.stock_radar_seen = True
         self.stock_radar_silent_frames = 0
+        # stock traffic after an acknowledgement voids it; the full guard applies again
+        self.radar_programming_acked = False
       elif self.radar_bus_healthy:
         self.stock_radar_silent_frames += 1
       else:
@@ -286,6 +293,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       for pci, sid, sub, nrc in zip(resp["PCI"], resp["SID"], resp["SUB"], resp["NRC"], strict=True):
         if pci == 3 and sid == 0x7F and sub == uds.SERVICE_TYPE.DIAGNOSTIC_SESSION_CONTROL and nrc != 0x78:
           self.radar_session_refused = True
+        elif pci == 6 and sid == uds.SERVICE_TYPE.DIAGNOSTIC_SESSION_CONTROL + 0x40 and sub == uds.SESSION_TYPE.PROGRAMMING:
+          self.radar_programming_acked = True
+      # an acknowledgement counts only for the request this episode sent
+      self.radar_programming_acked &= self.radar_session.programming_sent
       # Ownership is established by the silence guard and then held on the controller's claim:
       # the radar stays in its diagnostic session through a bus blip, so recovery does not
       # re-run the guard. Stock traffic ends the claim on the alive window either way.
@@ -328,10 +339,13 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
 
     # Stock LKAS must be switched on: the EPS applies no LKAS torque otherwise. Off is LANE_LINES 0
     # (the LAS switch) or both CAM_SETTINGS intervention bits clear; a car that never sends
-    # CAM_SETTINGS reads on (docs/zoompilot/mazda-lateral.md).
+    # CAM_SETTINGS reads on (docs/zoompilot/mazda-lateral.md). A faulted camera also sends LANE_LINES 0,
+    # with its error bits set; that is the camera fault, not the switch.
     if len(cp_cam.vl_all["CAM_SETTINGS"]["LKAS_INERVENTION_ON1"]) > 0:
       self.lkas_setting_on = any(cp_cam.vl["CAM_SETTINGS"][s] for s in ("LKAS_INERVENTION_ON1", "ILKAS_NTERVENTION_ON2"))
-    ret.invalidLkasSetting = (cam_laneinfo_fresh and cp_cam.vl["CAM_LANEINFO"]["LANE_LINES"] == 0) or not self.lkas_setting_on
+    camera_faulted = cp_cam.vl["CAM_LANEINFO"]["ERR_BIT"] == 1 or cp_cam.vl["CAM_LKAS"]["ERR_BIT_1"] == 1
+    las_off = cam_laneinfo_fresh and cp_cam.vl["CAM_LANEINFO"]["LANE_LINES"] == 0 and not camera_faulted
+    ret.invalidLkasSetting = las_off or not self.lkas_setting_on
     self.update_lkas_arming(ret.invalidLkasSetting)
     self.lkas_setting_invalid = ret.invalidLkasSetting
 
@@ -363,7 +377,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # camera signals
     self.cam_lkas = cp_cam.vl["CAM_LKAS"]
     self.cam_laneinfo = cp_cam.vl["CAM_LANEINFO"]
-    ret.steerFaultPermanent = cp_cam.vl["CAM_LKAS"]["ERR_BIT_1"] == 1
+    # The EPS's own fault; the camera's ERR_BIT_1 follows it (docs/zoompilot/mazda-lateral.md).
+    ret.steerFaultPermanent = cp.vl["STEER_RATE"]["LKAS_FAULT"] == 1
     self.hbc_request = cam_laneinfo_fresh and self.cam_laneinfo["BIT2"] == 1
 
     # Decode distance, set-speed, resume, cancel, and main-button events.

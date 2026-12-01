@@ -161,7 +161,7 @@ class TestMazdaSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTes
 
 class TestMazdaEpsSafety(TestMazdaSafety):
   """Every gen1 Mazda EPS, steer-to-zero and legacy firmware alike: MazdaSafetyFlags.EPS_HW selects
-  the 1200-count envelope with the EPS's own 12/12 slew. The numbers are the controller's, so the
+  the 1200-count envelope with the EPS's own 10/10 slew. The numbers are the controller's, so the
   panda is proven against exactly what the car side runs."""
 
   SAFETY_PARAM = MazdaSafetyFlags.EPS_HW
@@ -170,13 +170,13 @@ class TestMazdaEpsSafety(TestMazdaSafety):
   MAX_RATE_DOWN = CarControllerParams.STEER_DELTA_DOWN
   MAX_TORQUE_LOOKUP = [0], [CarControllerParams.EPS_STEER_MAX]
 
-  MAX_RT_DELTA = 384
+  MAX_RT_DELTA = 320
 
   DRIVER_TORQUE_ALLOWANCE = CarControllerParams.STEER_DRIVER_ALLOWANCE
   DRIVER_TORQUE_FACTOR = CarControllerParams.STEER_DRIVER_MULTIPLIER
 
   def test_upstream_envelope_without_the_bit(self):
-    # with it clear upstream's limits refuse the very first frame above 800 and the 12-count ramp.
+    # with it clear upstream's limits refuse the very first frame above 800.
     # 4, the retired legacy-firmware bit, selects nothing: a car side that still sends it alone
     # gets the stricter limits, never looser ones
     for param in (0, 4):
@@ -243,6 +243,18 @@ class TestMazdaLongitudinalSafety(TestMazdaEpsSafety, common.LongitudinalAccelSa
     self._rx(self._pcm_status_msg(True))
     self.assertFalse(self.safety.get_controls_allowed())
 
+  def test_button_window_counts_each_frame_once(self):
+    # both safety copies count CRZ_BTNS frames, each once per frame: the window is 10 frames
+    for idle, allowed in ((9, True), (10, False)):
+      with self.subTest(idle=idle):
+        self._reset_safety_hooks()
+        self._rx(self._pcm_status_msg(False))
+        self._press_set()
+        for _ in range(idle):
+          self._rx(self._button_msg())
+        self._rx(self._pcm_status_msg(True))
+        self.assertEqual(allowed, self.safety.get_controls_allowed())
+
   def test_armed_controls_latch_past_the_window(self):
     self._press_set()
     self._rx(self._pcm_status_msg(True))
@@ -303,6 +315,18 @@ class TestMazdaLongitudinalSafety(TestMazdaEpsSafety, common.LongitudinalAccelSa
         self.assertFalse(self._tx(common.make_msg(bus, 0x21b, 8, pegged_frame(0xc6, 0x80, 0x00))))
         # and pegged with stop bits set is not a stock pattern either
         self.assertFalse(self._tx(common.make_msg(bus, 0x21b, 8, pegged_frame(0xc0, 0x84, 0x00))))
+
+  def test_stock_crz_info_standby_is_byte_exact(self):
+    # one byte off the stock standby frame, checksum valid: the pegged command is read as a
+    # command and fails the accel limits
+    standby = bytes([0x01, 0xff, 0xe3, 0xff, 0xc0, 0x00, 0x00])
+    self.safety.set_controls_allowed(True)
+    for bus in (0, 2):
+      for i, val in ((0, 0x00), (1, 0xfe), (2, 0xe7), (3, 0xfe), (6, 0x10)):
+        dat = bytearray(standby)
+        dat[i] = val
+        dat.append((0xff - sum(dat)) & 0xff)
+        self.assertFalse(self._tx(common.make_msg(bus, 0x21b, 8, bytes(dat))), f"{bus=} byte {i}")
 
   def test_empty_radar_tracks_allowed(self):
     radar_messages = {
@@ -371,6 +395,7 @@ class TestMazdaLongitudinalSafety(TestMazdaEpsSafety, common.LongitudinalAccelSa
   def test_radar_uds_allowlist(self):
     # tester present and session control only, main bus only
     self.assertTrue(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("023e800000000000"))))
+    self.assertTrue(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("0210010000000000"))))
     self.assertTrue(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("0210020000000000"))))
     self.assertFalse(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("0210030000000000"))))
     self.assertFalse(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("0227010000000000"))))
@@ -429,6 +454,14 @@ class TestMazdaLongitudinalSafety(TestMazdaEpsSafety, common.LongitudinalAccelSa
       self.assertFalse(self.safety.get_acc_main_on())
       self.assertFalse(self.safety.get_controls_allowed_lateral())
 
+  def test_main_stays_off_past_the_debounce(self):
+    self._armed()
+    self._main_off(3 * DEBOUNCE, brake=False)
+    self.assertFalse(self.safety.get_acc_main_on())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._rx(self._pedals_msg(True))
+    self.assertTrue(self.safety.get_acc_main_on())
+
   def test_short_dropout_is_held(self):
     self._armed()
     for _ in range(3):
@@ -467,7 +500,7 @@ class TestMazdaLongitudinalSafety(TestMazdaEpsSafety, common.LongitudinalAccelSa
         self.assertTrue(self._tx(msg))
 
 
-class MazdaTjaButtonBase(unittest.TestCase):
+class MazdaTjaButtonBase(common.SafetyTestBase):
   """MADS on, the TJA button declared (or not) through the sunnypilot safety param."""
 
   TJA_BUTTON = False
@@ -478,12 +511,16 @@ class MazdaTjaButtonBase(unittest.TestCase):
     self._init(tja_button=self.TJA_BUTTON)
 
   def _init(self, tja_button, param=0):
-    self.safety.set_current_safety_param_sp(MazdaSafetyFlagsSP.TJA_BUTTON if tja_button else 0)
+    param_sp = MazdaSafetyFlagsSP.TJA_BUTTON if tja_button else 0
+    self.safety.set_current_safety_param_sp(param_sp)
     self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, param)
     self.safety.init_tests()
+    # init_tests clears it: keep the param the hooks were built from, so _reset_safety_hooks rebuilds them
+    self.safety.set_current_safety_param_sp(param_sp)
     self.safety.set_mads_params(True, False, False)
 
   def tearDown(self):
+    super().tearDown()
     self.safety.set_current_safety_param_sp(0)
     self.safety.set_mads_params(False, False, False)
 
@@ -587,7 +624,7 @@ class TestMazdaMainOnMads(MazdaTjaButtonBase):
   def _expire_lateral(self):
     self.safety.set_heartbeat_engaged_mads(False)
     for _ in range(3):
-      self.safety.mads_heartbeat_engaged_check()
+      self.safety.mads_heartbeat_check()
     self.assertFalse(self.safety.get_controls_allowed_lateral())
 
   def test_on_rearms_standby_without_engaging_cruise(self):
@@ -645,7 +682,7 @@ class TestMazdaMainOnMads(MazdaTjaButtonBase):
     self.assertTrue(self.safety.get_controls_allowed_lateral())
 
 
-class TestMazdaIgnition(unittest.TestCase):
+class TestMazdaIgnition(common.SafetyTestBase):
   TX_MSGS: list = []
 
   def setUp(self):
@@ -688,6 +725,12 @@ class TestMazdaMrccOffCleanup(MazdaTjaButtonBase):
     self.safety.safety_rx_hook(self._pedals(True))
     self.assertTrue(self.safety.safety_tx_hook(self._mrcc_off()))
 
+  def test_exact_tap_allowed_after_reset_safety_hooks(self):
+    # rebuilt from the same declaration
+    self._reset_safety_hooks()
+    self.safety.safety_rx_hook(self._pedals(True))
+    self.assertTrue(self.safety.safety_tx_hook(self._mrcc_off()))
+
   def test_exact_tap_blocked_undeclared(self):
     self._init(tja_button=False)
     self.safety.safety_rx_hook(self._pedals(True))
@@ -723,6 +766,26 @@ class TestMazdaMrccOffCleanup(MazdaTjaButtonBase):
         # only the CTR variation stays valid; anything else is a composite command
         allowed = over == {"CTR": 12}
         self.assertEqual(allowed, self.safety.safety_tx_hook(msg))
+
+  def test_tap_is_byte_exact(self):
+    # the packed tap, then one bit off in each byte the counter does not own
+    tap = bytes([0x00, 0x81, 0xfe, 0xc0 | (self.MRCC_OFF_VALUES["CTR"] << 2), 0x00, 0x00, 0x00, 0x00])
+    self.safety.safety_rx_hook(self._pedals(True))
+    self.assertTrue(self.safety.safety_tx_hook(common.make_msg(0, 0x9d, 8, tap)))
+    for i, val in ((3, tap[3] | 0x01), (3, tap[3] | 0x02), (3, tap[3] & 0x7f), (3, tap[3] & 0xbf), (4, 0x01), (5, 0x01), (6, 0x01), (7, 0x01)):
+      dat = bytearray(tap)
+      dat[i] = val
+      self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, 0x9d, 8, bytes(dat))), f"byte {i} = {val:#x}")
+
+  def test_master_button_at_rest_is_not_a_tap(self):
+    # BIT1 high is the MRCC master button at rest, as the controller's own button frames carry it
+    self.safety.safety_rx_hook(self._crz_ctrl(False))
+    for bit1_inv in (0, 1):
+      msg = self.packer.make_can_msg_safety("CRZ_BTNS", 0, {"CAN_OFF": 1, "BIT1": 1, "BIT1_INV": bit1_inv})
+      self.assertTrue(self.safety.safety_tx_hook(msg))
+    # pressed beside a cancel it is a composite command
+    msg = self.packer.make_can_msg_safety("CRZ_BTNS", 0, {"CAN_OFF": 1, "BIT1": 0, "BIT1_INV": 1})
+    self.assertFalse(self.safety.safety_tx_hook(msg))
 
   def test_cancel_still_allowed_while_not_controlling(self):
     self.safety.safety_rx_hook(self._crz_ctrl(False))

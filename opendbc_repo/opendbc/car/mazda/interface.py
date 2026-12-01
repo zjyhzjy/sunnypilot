@@ -72,15 +72,17 @@ class CarInterface(CarInterfaceBase):
       # The car owns engagement and preserves its setpoint through radar teardown.
       ret.pcmCruise = True
       ret.radarUnavailable = True
-      ret.stopAccel = -1.024  # stock MRCC standstill command
-      ret.longitudinalActuatorDelay = 0.36  # measured ~0.3 s dead time + ~0.3 s first-order lag
+      ret.stopAccel = -1.0  # stock MRCC standstill command, raw -1024
+      # Gas responds in 0-0.2 s, the friction brake in 0.75-0.85 s.
+      ret.longitudinalActuatorDelay = 0.5
 
     carlog.debug({"event": "mazdaRadarVerdict", "radarUnavailable": ret.radarUnavailable,
                   "platformClaim": Bus.radar in DBC[candidate], "g46lRadar": g46l_radar, "steerToZeroEps": steer_to_zero})
 
-    ret.enableBsm = 0x477 in fingerprint[0]
+    if 0x477 in fingerprint[0]:
+      ret.flags |= MazdaFlags.HAS_BSM.value
 
-    # Command-to-torque lag measured on the EPS hardware; lagd learns the remaining delay.
+    # lagd starts from this plus 0.2 s; CX-5 drives learn 0.30-0.34 s.
     ret.steerActuatorDelay = 0.14
     ret.steerLimitTimer = 0.8
 
@@ -101,7 +103,7 @@ class CarInterface(CarInterfaceBase):
     # hardware swap or a branch switch without reinstall.
     # Oceania clusters over-read the held cruise speed (MazdaFlagsSP.OCEANIA_CLUSTER).
     if is_valid_vin(stock_cp.carVin) and Vin(stock_cp.carVin).wmi == WMI.OCEANIA_EXPORT:
-      ret.flags |= MazdaFlagsSP.OCEANIA_CLUSTER
+      ret.flags |= MazdaFlagsSP.OCEANIA_CLUSTER.value
 
     vin_platform = platform_from_vin(stock_cp.carVin)
     if vin_platform is not None and vin_platform != str(candidate):

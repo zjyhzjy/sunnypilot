@@ -31,8 +31,8 @@ CONNECT_TIMEOUT = 45.0
 CONNECT_DELAY = 0.5
 # four frame periods, and four times the slowest frame seen. A host that goes
 # silent with no USB edge (a hung server, a phone's cable) costs one frame this
-# long plus the small model's, inside modelV2's 0.5 s alive limit; 0.5 s here
-# flashed commIssue on top of the fallback
+# long plus the small model's, inside modelV2's 0.5 s alive limit; at 0.5 s
+# here commIssue flashes on top of the fallback
 INFERENCE_TIMEOUT = 0.2
 # between joins while neither end has the picked model and nothing else is built
 MODEL_WAIT = 60.0
@@ -43,6 +43,8 @@ PRESENT_TIMEOUT = 5.0
 # hardware; the ceiling is only there so a server that has stopped answering
 # does not hold the caller for the rest of the day.
 BUILD_TIMEOUT = 1800.0
+# and on top of that, a server downloading the model itself: 1.75 GB at 1 MB/s
+FETCH_TIMEOUT = 1800.0
 
 
 class ModelMissing(RuntimeError):
@@ -52,6 +54,7 @@ class ModelMissing(RuntimeError):
   (joining._join_loop)."""
   retry_after = MODEL_WAIT
   waiting = 'big model not downloaded yet'
+  code = 'model_missing'   # waiting's progress code (status.PROGRESS_CODES)
 
 
 def _left(deadline: float | None, default: float) -> float:
@@ -104,7 +107,7 @@ class Link:
   def open(self, deadline: float | None = None):
     """The client, opening one if we have not got one yet, or if the one held
     is dead: a big model retired after a link loss closes its client, and
-    reusing it failed the next attempt with EBADF, 5 s after every loss."""
+    reusing it fails the next attempt with EBADF."""
     if self.client is not None and self.client.dead:
       self.close()
     if self.client is None:
@@ -222,15 +225,16 @@ def connect_patiently(link: Link):
 # -- making the Jetson ready ------------------------------------------------------
 
 def identity(parts, entry: dict) -> tuple[str, int]:
-  """The picked model's sha256 and byte count, from the catalog model's LFS
-  pointer, so the comma can name the model without holding or hashing the
-  ONNX. Looked up once per model ever and kept in a param: the one part of
-  provisioning that needs the internet."""
+  """The picked model's sha256 and byte count, from the model index, so the
+  comma can name the model without holding or hashing the ONNX. A row has
+  them already where the comma's copy of the index knows the model; one it
+  does not fetches the index again, the one part of provisioning that may
+  need the internet."""
   sha256, nbytes = entry.get('oid'), entry.get('size')
   if sha256 and nbytes:
     return sha256, int(nbytes)
-  parts.progress.report('connect', 0.0, 'finding model')
-  return parts.models.resolve_pointer(entry['ref'])
+  parts.progress.report('connect', 0.0, 'finding model', code='finding_model')
+  return parts.models.resolve(entry.get('ref'), sha256)
 
 
 # What has already been hashed in this process, keyed on the file as it was
@@ -277,21 +281,27 @@ def verified_upload(log, model_path: Path | None, sha256: str, nbytes: int) -> P
 
 
 def ensure(parts, client, sha256: str, nbytes: int, model_path: Path | None, *,
-           progress=None, should_stop=None, build_timeout: float = BUILD_TIMEOUT):
+           progress=None, should_stop=None, build_timeout: float = BUILD_TIMEOUT, ref: str | None = None,
+           fetch: bool = True):
   """Make the server ready for this model and remember what it answered.
   Asks without the file first: the server answers from the sha alone when it
-  has the model, which is every parked poll and every join. EngineMissing means
-  the Jetson has neither the plan nor the bytes, and neither has the caller."""
+  has the model, which is every parked poll and every join. Without the file
+  here either, the server is asked to download the model itself, which only
+  the Jetson needs. EngineMissing means the Jetson has neither the plan nor
+  the bytes and could not get them, and neither has the caller. `fetch` False
+  never asks for the download: a stand-in is a model the server has. `ref`,
+  the catalog's name for the model, goes with a download."""
   from jetlink.client import EngineMissing
-  ask = functools.partial(client.ensure_engine, sha256, nbytes, progress=progress,
-                          build_timeout=build_timeout, should_stop=should_stop)
+  fetch = fetch and model_path is None
+  ask = functools.partial(client.ensure_engine, sha256, nbytes, progress=progress, should_stop=should_stop)
   try:
-    spec = ask(onnx_path=None)
+    spec = ask(onnx_path=None, fetch=fetch, ref=ref if fetch else None,
+               build_timeout=build_timeout + (FETCH_TIMEOUT if fetch else 0.0))
   except EngineMissing:
     upload = verified_upload(parts.log, model_path, sha256, nbytes)
     if upload is None:
       raise
-    spec = ask(onnx_path=upload)
+    spec = ask(onnx_path=upload, build_timeout=build_timeout)
   parts.spec.store(spec)
   return spec
 
@@ -302,10 +312,9 @@ def stand_in(parts, hello: dict, pick: str, built) -> tuple[str, int] | None:
 
   The server's hello says what it has: the model it has loaded and the ones it
   has built. The pick wins whenever the server has it. Otherwise the model it
-  has loaded drives, so the iPhone the user set to Cinque Terre V3 serves that
-  rather than whatever the comma last built on some other server (ResAction on
-  the Jetson, 2026-10-07); then the comma's own record of the last model built,
-  if this server has it too. A server that lists nothing has only the record
+  has loaded drives, so a phone set to its own model serves that rather than
+  whatever the comma last built on some other server; then the comma's own
+  record of the last model built, if this server has it too. A server that lists nothing has only the record
   to go on."""
   cached = hello.get('cached_models')
   have = None
@@ -315,8 +324,7 @@ def stand_in(parts, hello: dict, pick: str, built) -> tuple[str, int] | None:
     if pick in have:
       return None
     if loaded:
-      # its size names it to the server, and only a catalog model resolved
-      # here, or the record, has one
+      # its size names it to the server: the record's, else the index's
       nbytes = built.nbytes if built is not None and built.sha256 == loaded else parts.models.size_for(loaded)
       if nbytes:
         return loaded, nbytes
@@ -331,7 +339,7 @@ def open_link(parts, link: Link, should_stop=None):
 
   The picked model is built here if the Jetson has not got it, minutes with
   the small model driving: a provisioning run works offroad only, so a model
-  picked in the driveway cost the whole drive otherwise. Only reached with
+  picked in the driveway would otherwise cost the whole drive. Only reached with
   the small model driving (the join loop stops asking once joined), so a build
   here never unloads an engine that is steering. Whatever this attempt cannot
   use stays on `link`, still open, for the next one.
@@ -346,17 +354,21 @@ def open_link(parts, link: Link, should_stop=None):
   # booting; both resolve on their own
   client = connect_patiently(link)
   try:
-    hello = client.hello(timeout=10.0)
+    sent = parts.models.hello_pick()
+    hello = parts.models.heard(client.hello(timeout=10.0, pick=sent), sent)
     parts.log.warning("jetlink: %s trt %s, engine %s, loaded %s",
                    hello.get('device'), hello.get('trt_version'),
                    hello.get('engine_state'), str(hello.get('loaded'))[:16])
     link.note_server(hello)
+    # a newer pick on the server drives, and is ours from now on
+    parts.models.adopt()
+    selected = parts.models.selected_model() or selected
     sha256, nbytes = identity(parts, selected)
     path = parts.models.shipped_model_path()
     built = parts.spec.ready_spec()
     standin = stand_in(parts, hello, sha256, built)
     if standin is not None:
-      # the user's choice (2026-10-06): a model already built drives until the
+      # by design, a model already built drives until the
       # pick is fetched and built, which a provisioning run does parked, rather
       # than the small model. Building here would unload it, and uploading
       # would share the link with its frames
@@ -370,15 +382,14 @@ def open_link(parts, link: Link, should_stop=None):
     # server that restarted reloads from the plan cache, 13 to 25 s; one
     # that has never seen this model builds it, 102 to 294 s
     spec = ensure(parts, client, sha256, nbytes, path, progress=parts.progress.report_with_eta,
-                  should_stop=should_stop)
+                  should_stop=should_stop, ref=selected.get('ref'), fetch=standin is None)
     client.deadline = INFERENCE_TIMEOUT
     return client, spec
   except EngineMissing as e:
     # neither end has the bytes. Fetching them is a provisioning run's job;
     # clear the record if it named this model, so the next one does. The link
-    # is fine and stays on `link`: closing it left a read queued that the next
-    # attempt's open had to bounce the gadget for, every 7 s for a whole drive
-    # (2026-10-06)
+    # is fine and stays on `link`: closing it leaves a read queued that the
+    # next attempt's open has to bounce the gadget for
     parts.spec.clear_ready(sha256)
     raise ModelMissing(str(e)) from e
   except BaseException:

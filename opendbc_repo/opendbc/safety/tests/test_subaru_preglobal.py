@@ -5,11 +5,10 @@ from opendbc.car.structs import CarParams
 from opendbc.car.subaru.values import SubaruSafetyFlags
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
-from opendbc.safety.tests.common import CANPackerSafety
-
-
+from opendbc.sunnypilot.car.subaru.values_ext import SubaruSafetyFlagsSP
 class TestSubaruPreglobalSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTest):
-  FLAGS = 0
+  SAFETY_MODEL = CarParams.SafetyModel.subaruPreglobal
+
   DBC = "subaru_outback_2015_generated"
   TX_MSGS = [[0x161, 0], [0x164, 0]]
   RELAY_MALFUNCTION_ADDRS = {0: (0x164, 0x161)}
@@ -23,12 +22,6 @@ class TestSubaruPreglobalSafety(common.CarSafetyTest, common.DriverTorqueSteerin
 
   DRIVER_TORQUE_ALLOWANCE = 75
   DRIVER_TORQUE_FACTOR = 10
-
-  def setUp(self):
-    self.packer = CANPackerSafety(self.DBC)
-    self.safety = libsafety_py.libsafety
-    self.safety.set_safety_hooks(CarParams.SafetyModel.subaruPreglobal, self.FLAGS)
-    self.safety.init_tests()
 
   def _set_prev_torque(self, t):
     self.safety.set_desired_torque_last(t)
@@ -58,11 +51,27 @@ class TestSubaruPreglobalSafety(common.CarSafetyTest, common.DriverTorqueSteerin
   def _pcm_status_msg(self, enable):
     values = {"Cruise_Activated": enable}
     return self.packer.make_can_msg_safety("CruiseControl", 0, values)
-
-
 class TestSubaruPreglobalReversedDriverTorqueSafety(TestSubaruPreglobalSafety):
-  FLAGS = SubaruSafetyFlags.PREGLOBAL_REVERSED_DRIVER_TORQUE
+  SAFETY_PARAM = SubaruSafetyFlags.PREGLOBAL_REVERSED_DRIVER_TORQUE
+
   DBC = "subaru_outback_2019_generated"
+class TestSubaruPreglobalStopAndGoSafety(TestSubaruPreglobalSafety):
+  """sunnypilot stop and go: the throttle and brake pedal the camera sees are openpilot's"""
+  STOP_AND_GO_MSGS = ((0x140, 8), (0xD1, 4))
+
+  TX_MSGS = TestSubaruPreglobalSafety.TX_MSGS + [[addr, 2] for addr, _ in STOP_AND_GO_MSGS]
+
+  def setUp(self):
+    libsafety_py.libsafety.set_current_safety_param_sp(SubaruSafetyFlagsSP.STOP_AND_GO)
+    super().setUp()
+
+  def test_stop_and_go_msgs_need_the_flag(self):
+    msgs = [common.make_msg(2, addr, length) for addr, length in self.STOP_AND_GO_MSGS]
+    for msg in msgs:
+      self.assertTrue(self._tx(msg))
+    self._reset_safety_hooks()  # the sunnypilot param is back to 0
+    for msg in msgs:
+      self.assertFalse(self._tx(msg))
 
 
 if __name__ == "__main__":

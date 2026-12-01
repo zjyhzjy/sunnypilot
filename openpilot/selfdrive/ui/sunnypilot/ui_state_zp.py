@@ -12,9 +12,11 @@ from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.dem
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.icbm_latch import icbm_active
 
 
+
 class UIStateZP:
   """zoompilot's additions to UIStateSP: jetlink's snapshot and the USB port it holds, the
-  torque bar's rail scale, the ICBM start lock and the brand the settings gate on."""
+  torque bar's rail scale, the ICBM start lock, the brand the settings gate on, Set Speed Assist's
+  switch and the home screens' model name."""
 
   def __init__(self):
     self.icbm_start_locked: bool = False
@@ -29,7 +31,16 @@ class UIStateZP:
     # lane lines: a torque tune saturates at the rail, below the carcontroller's full scale
     self.torque_utilization: float = 0.0
     self._steer_rail_schedule = None
-    self.sm_services_ext.append("modelDataV2SP")
+    # Set Speed Assist (ExperimentalModeSetSpeed), the quick toggles' switch since chill mode went
+    self.speed_assist: bool = False
+    # the carrying model's short name for the home screens; None with HomeShowActiveModel off
+    self.home_model_name: str | None = None
+    # lane center assist on (Blendful): its center line shows
+    self.lane_center: bool = False
+    # the 3X's gauge under the steering arc (LaneCenterUI); it also needs lane center on
+    self.lane_center_gauge: bool = False
+    # the 3X's confidence ball
+    self.confidence_ball: bool = False
 
   def update(self) -> None:
     # read where sm is updated, so the params thread never touches a message
@@ -38,6 +49,10 @@ class UIStateZP:
     self._update_icbm_start_lock()
 
   def update_params(self) -> None:
+    self.speed_assist = self.params.get_bool("ExperimentalModeSetSpeed")
+    self.lane_center = self.params.get_bool("Blendful")
+    self.lane_center_gauge = self.params.get_bool("LaneCenterUI")
+    self.confidence_ball = self.params.get_bool("ConfidenceBall")
     self._steer_rail_schedule = get_steer_rail_schedule(self.CP) if self.CP is not None else None
     # on the 5 Hz params pass, not per frame in a layout; a fitted chestnut owns chestnut_state
     self.jetlink = None if self.sm['deviceState'].chestnutPresent else jetlink_adapter.status()
@@ -46,6 +61,47 @@ class UIStateZP:
     # usb_unknown decision; recognising it late still clears "unknown"
     if (view := self.jetlink_view) is not None and view.present and self.usb_unknown:
       self.usb_unknown = False
+    # here rather than per frame: it reads the model slots and, on a list refetch, the lists
+    from openpilot.selfdrive.ui.sunnypilot.home_model import carrying_short_name
+    self.home_model_name = carrying_short_name() if self.params.get_bool("HomeShowActiveModel") else None
+
+  def cable_may_be_chestnut(self) -> bool:
+    """Upstream takes a cable on the port at the onroad edge for a chestnut still
+    enumerating; with Jetlink on it is the Jetson's or the phone's."""
+    return jetlink_adapter.chestnut_cable(self.usb_connected)
+
+  @property
+  def cruise_engaged(self) -> bool:
+    """Cruise is engaged: openpilot's longitudinal, or the car's own ACC with openpilot steering.
+    False under MADS lateral-only."""
+    return self.received_since_started('selfdriveState') and self.sm['selfdriveState'].enabled
+
+  @property
+  def long_engaged(self) -> bool:
+    """openpilot is driving longitudinal right now. Not under MADS lateral-only, and not on a car
+    whose stock radar is still in charge (Mazda alpha long before the takeover blocks engaging)."""
+    return self.has_longitudinal_control and self.cruise_engaged
+
+  @property
+  def speed_assist_active(self) -> bool:
+    return self.has_longitudinal_control and self.speed_assist
+
+  def set_speed_assist(self, on: bool) -> None:
+    """The setting; the planner and selfdrived's alert pick it up within a second."""
+    self.params.put_bool("ExperimentalModeSetSpeed", on, block=True)
+    self.speed_assist = on
+
+  def toggle_speed_assist(self) -> None:
+    """The quick toggles: mici home's long press and the tizi onroad button."""
+    if self.has_longitudinal_control:
+      self.set_speed_assist(not self.speed_assist)
+
+  def set_alpha_longitudinal(self, on: bool) -> None:
+    """The setting, offroad or disengaged onroad. card reads it at fingerprint, so onroad it
+    cycles the onroad state; hardwared holds that cycle for any stock ECU hand-back first."""
+    self.params.put_bool("AlphaLongitudinalEnabled", on, block=True)
+    if self.started:
+      self.params.put_bool("OnroadCycleRequested", True, block=True)
 
   def _update_icbm_start_lock(self) -> None:
     """card moves ICBM only between engagements (icbm_latch), so a feature that needs it,
@@ -76,13 +132,12 @@ class UIStateZP:
     """jetlink's snapshot when the chestnut icon is the link's: no chestnut
     fitted, and something to show. Presence comes from jetlink: the comma is
     the gadget and enumerates nothing."""
-    s = self.jetlink
-    return s if s is not None and (s.enabled or s.present or s.progress is not None) else None
+    return self.jetlink if self.jetlink is not None and self.jetlink.shown else None
 
   def _jetlink_state(self, view):
     """ChestnutState for the link: progress and the records offroad, modelV2 and acceleratorState onroad"""
     from openpilot.selfdrive.ui.ui_state import ChestnutState  # defined by the class that mixes this in
-    model_seen = self.sm.recv_frame["modelV2"] > self.started_frame
+    model_seen = self.received_since_started("modelV2")
     running_big = self.sm.alive["modelV2"] and self.sm["modelV2"].big
     return ChestnutState(view.icon(self.started, model_seen, running_big, self._accelerator_state_name))
 
@@ -101,6 +156,6 @@ class UIStateZP:
     on turns ADB off, and the developer panels grey its toggle out. Here, not
     in the panels, so a link set from sunnylink counts too. jetlink's owner
     retries the port in seconds while ADB's gadget still holds it."""
-    self.adb_blocked = self.jetlink is not None and self.jetlink.enabled
+    self.adb_blocked = self.jetlink is not None and self.jetlink.holds_port
     if self.adb_blocked and self.params.get_bool("AdbEnabled"):
       self.params.put_bool("AdbEnabled", False, block=True)
