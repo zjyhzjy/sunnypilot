@@ -35,6 +35,10 @@
 #include "opendbc/safety/modes/byd.h"
 #include "opendbc/safety/modes/hyundai_canfd.h"
 
+static bool GET_BIT(const CANPacket_t *msg, uint32_t b) {
+  return ((msg->data[b / 8U] >> (b % 8U)) & 0x1U) != 0U;
+}
+
 static uint32_t GET_BYTES_LE(const CANPacket_t *msg, int start, int len) {
   uint32_t ret = 0U;
   for (int i = 0; i < len; i++) {
@@ -180,14 +184,12 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
   }
   bool valid = is_msg_valid(index);
   if (!valid) {
-    safety.controls_allowed = false;
+    exit_controls();
   }
   return valid;
 }
 
 static bool rx_hook_copy(const CANPacket_t *msg) {
-  bool controls_allowed_prev = safety.controls_allowed;
-
   bool valid = rx_msg_safety_check(msg, &safety_setup.current_safety_config, safety_setup.current_hooks);
   bool whitelisted = get_addr_check_index(msg, safety_setup.current_safety_config.rx_checks, safety_setup.current_safety_config.rx_checks_len) != -1;
   if (valid && whitelisted) {
@@ -208,11 +210,6 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
     if (m->check_relay) {
       stock_ecu_check((m->addr == addr) && (m->bus == msg->bus));
     }
-  }
-
-  // reset mismatches on rising edge of controls_allowed to avoid rare race condition
-  if (safety.controls_allowed && !controls_allowed_prev) {
-    safety.heartbeat_engaged_mismatches = 0;
   }
 
   return valid;
@@ -281,31 +278,23 @@ static int fwd_hook_copy(int bus_num, int addr) {
 static void tick_copy(void) {
   safety.safety_mode_cnt += 1U;
 
-  const uint32_t MAX_MISSED_MSGS = 10U;
   bool rx_checks_invalid = false;
   uint32_t ts = safety_ts;
   for (int i=0; i < safety_setup.current_safety_config.rx_checks_len; i++) {
     RxStatus *status = &safety.rx_status[i];
     uint32_t elapsed_time = safety_get_ts_elapsed(ts, status->last_timestamp);
-    // lag threshold is max of: 1s and MAX_MISSED_MSGS * expected timestep.
-    // Quite conservative to not risk false triggers.
-    // 2s of lag is worse case, since the function is called at 1Hz
-    const CanMsgCheck *m = &safety_setup.current_safety_config.rx_checks[i].msg[status->index];
-    // TestSafetyConfigs: never 0, and 10Hz or more unless the message sets ignore_frequency_check
-    uint32_t timestep = 1000000U / m->frequency;
-    uint32_t lag_limit = timestep * MAX_MISSED_MSGS;
-    if (lag_limit < 1000000U) {
-      lag_limit = 1000000U;
+    // lagging after 1s, at least 10 missed messages since RX checks are >= 10Hz (see TestSafetyConfigs)
+    // 2s of lag is worst case, since the function is called at 1Hz
+    const CanMsgCheck *msg_check = &safety_setup.current_safety_config.rx_checks[i].msg[status->index];
+    uint32_t lag_threshold = 1000000U;
+    if (msg_check->ignore_frequency_check) {
+      // 10 missed messages, over 1s since flagged checks are below 10Hz (see TestSafetyConfigs)
+      lag_threshold = 10U * (1000000U / msg_check->frequency);
     }
-    bool lagging = elapsed_time > lag_limit;
-    status->lagging = lagging;
-    if (lagging) {
-      safety.controls_allowed = false;
+    status->lagging = elapsed_time > lag_threshold;
+    if (status->lagging || !is_msg_valid(i)) {
+      exit_controls();
       mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
-    }
-
-    if (lagging || !is_msg_valid(i)) {
-      safety.controls_allowed = false;
       // a mode change resets every check and the first tick can land before a slow message's first
       // frame: like the relay check, report one not seen yet only after 1s of transition
       if (status->msg_seen || (safety.safety_mode_cnt > RELAY_TRNS_TIMEOUT)) {
@@ -322,7 +311,7 @@ static void heartbeat_check_copy(void) {
   if (safety.controls_allowed && !safety.heartbeat_engaged) {
     safety.heartbeat_engaged_mismatches += 1U;
     if (safety.heartbeat_engaged_mismatches >= 3U) {
-      safety.controls_allowed = false;
+      exit_controls();
     }
   } else {
     safety.heartbeat_engaged_mismatches = 0U;
@@ -338,7 +327,7 @@ static void relay_malfunction_set(void) {
 // exit controls on rising edge of a press, or on any press when while_held
 static void disengage_on_press(bool pressed, bool *pressed_prev, bool while_held) {
   if (pressed && (!*pressed_prev || while_held)) {
-    safety.controls_allowed = false;
+    exit_controls();
   }
   *pressed_prev = pressed;
 }
@@ -394,7 +383,7 @@ static const safety_hook_config safety_hook_registry[] = {
 };
 
 static int set_hooks_copy(uint16_t mode, uint16_t param) {
-  // MADS flags are set before the safety mode, like alternative_experience
+  // sunnypilot: the MADS flags are set before the safety mode, like the alternative experience
   const bool mads_enabled = safety.m_mads_state.system_enabled;
   const bool mads_disengage_lateral_on_brake = safety.m_mads_state.disengage_lateral_on_brake;
   const bool mads_pause_lateral_on_brake = safety.m_mads_state.pause_lateral_on_brake;
@@ -409,7 +398,6 @@ static int set_hooks_copy(uint16_t mode, uint16_t param) {
 
   mads_set_system_state(mads_enabled, mads_disengage_lateral_on_brake, mads_pause_lateral_on_brake);
 
-  // gas interceptor
   safety_setup.enable_gas_interceptor = false;
 
   safety_config cfg = {0};
@@ -485,19 +473,13 @@ void safety_alternative_experience(int alt_exp) {
   safety_b.setup.alternative_experience = alt_exp;
 }
 
-void safety_heartbeat_check(void) {
-  current_copy = &safety_b;
-  heartbeat_check_copy();
-  current_copy = &safety_a;
-  heartbeat_check_copy();
-}
-
 // set before set_safety_hooks, the safety mode's init reads it
 void safety_param_sp(uint16_t param_sp) {
   safety_a.setup.current_safety_param_sp = param_sp;
   safety_b.setup.current_safety_param_sp = param_sp;
 }
 
+// set after safety_alternative_experience, before set_safety_hooks
 void safety_mads_alternative_experience(void) {
   current_copy = &safety_b;
   mads_set_alternative_experience(&safety_setup.alternative_experience);
@@ -508,6 +490,13 @@ void safety_mads_alternative_experience(void) {
 void safety_heartbeat_mads(bool engaged_mads) {
   safety_a.state.heartbeat_engaged_mads = engaged_mads;
   safety_b.state.heartbeat_engaged_mads = engaged_mads;
+}
+
+void safety_heartbeat_check(void) {
+  current_copy = &safety_b;
+  heartbeat_check_copy();
+  current_copy = &safety_a;
+  heartbeat_check_copy();
 }
 
 int set_safety_hooks(uint16_t mode, uint16_t param) {
@@ -563,13 +552,24 @@ static int ROUND(float val) {
   return (int)rounded;
 }
 
+// the only writers of controls_allowed (see test_globals.py)
+// every engagement resets the heartbeat mismatches, even if controls are already allowed from one openpilot refused
+static void enter_controls(void) {
+  safety.controls_allowed = true;
+  safety.heartbeat_engaged_mismatches = 0U;
+}
+
+static void exit_controls(void) {
+  safety.controls_allowed = false;
+}
+
 static void pcm_cruise_check(bool cruise_engaged) {
   // Enter controls on rising edge of stock ACC, exit controls if stock ACC disengages
   if (!cruise_engaged) {
-    safety.controls_allowed = false;
+    exit_controls();
   }
   if (cruise_engaged && !safety.cruise_engaged_prev) {
-    safety.controls_allowed = true;
+    enter_controls();
   }
   safety.cruise_engaged_prev = cruise_engaged;
 }
@@ -579,9 +579,9 @@ static void speed_mismatch_check(const float speed_2) {
   // For safety modes that use speed to adjust torque or angle limits
   // compared in vehicle_speed's integer units, so the limit is exact
   const int MAX_SPEED_DELTA = 2 * (int)VEHICLE_SPEED_FACTOR;  // 2 m/s
-  bool is_invalid_speed = safety_abs_int(ROUND(speed_2 * VEHICLE_SPEED_FACTOR) - safety.vehicle_speed.values[0]) > MAX_SPEED_DELTA;
-  if (is_invalid_speed) {
-    safety.controls_allowed = false;
+  const int speed_delta = ROUND(speed_2 * VEHICLE_SPEED_FACTOR) - safety.vehicle_speed.values[0];
+  if (safety_max_limit_check(speed_delta, MAX_SPEED_DELTA, -MAX_SPEED_DELTA)) {
+    exit_controls();
   }
 }
 

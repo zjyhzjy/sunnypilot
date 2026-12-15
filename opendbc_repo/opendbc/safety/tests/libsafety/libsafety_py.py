@@ -83,13 +83,12 @@ int get_desired_angle_last(void);
 void set_honda_bosch_long(bool c);
 int get_honda_hw(void);
 void set_ignition_can(bool c);
-uint32_t get_acc_main_on_mismatches(void);
 int get_temp_debug(void);
 void mutation_set_active_mutant(int id);
 int mutation_get_active_mutant(void);
 """)
 
-ffi.cdef("extern SafetyCopy safety_a; extern SafetyCopy safety_b; extern bool safety_redundancy_fault;")
+ffi.cdef("extern SafetyCopy safety_a; extern SafetyCopy safety_b; extern bool safety_redundancy_fault; extern uint32_t ignition_can_cnt;")
 
 # cffi builds these from the C sources at load time, so there is nothing to check statically
 LibSafety = Any
@@ -107,11 +106,12 @@ def __getattr__(name):
     return libsafety
   raise AttributeError(name)
 
-def make_CANPacket(addr: int, bus: int, dat):
+def make_CANPacket(addr: int, bus: int, dat, fill: int = 0):
   ret = ffi.new('CANPacket_t *')
   ret[0].extended = 1 if addr >= 0x800 else 0
   ret[0].addr = addr
   ret[0].data_len_code = LEN_TO_DLC[len(dat)]
   ret[0].bus = bus
-  ret[0].data = bytes(dat)
+  # fill is the buffer past the msg's length, which the safety must never read
+  ret[0].data = bytes(dat) + bytes([fill]) * (len(ret[0].data) - len(dat))
   return ret

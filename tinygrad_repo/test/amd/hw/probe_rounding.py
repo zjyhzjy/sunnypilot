@@ -1,9 +1,3 @@
-# Probe how a gfx12 GPU rounds the float instructions a driving model runs, so the amd emulator can match it bit for bit.
-#   on the chestnut:  DEV=USB+AMD python test/amd/hw/probe_rounding.py run hw.npz
-#   on the mock:      DEV=MOCKUSB+AMD python test/amd/hw/probe_rounding.py run emu.npz
-#   then:             python test/amd/hw/probe_rounding.py compare hw.npz emu.npz
-# unary ops sweep bit patterns generated on the GPU; f32 results are stored as an int8 ulp delta from the correctly rounded value
-# so the file stays small enough for the device relay. inputs of the other probes are regenerated from SEED, not stored.
 import sys, time
 import numpy as np
 from tinygrad.device import Device, Buffer
@@ -26,14 +20,11 @@ def gpu(data:np.ndarray) -> Buffer:
 
 def readback(b:Buffer) -> np.ndarray: return np.frombuffer(bytes(b.as_memoryview()), dtype=np.uint32).copy()
 
-# s[4:5] out, s[6:7] in0, s[8:9] in1, s[10:11] in2; v[1] = global index, v[10:11] = its byte offset
-# s_denorm_mode first: run in the float mode llvm gives model kernels (f32 and f16/f64 denormals kept), not the asm default (f32 flushed)
 MODE = [r4.s_denorm_mode(simm16=0xF)]
 PROLOGUE = MODE + [r4.s_load_b256(s[4:11], s[0:1], soffset=NULL), r4.s_wait_kmcnt(simm16=0), r4.s_lshl_b32(s[12], ttmp[9], 8),
             r4.v_add_nc_u32_e32(v[1], s[12], v[0]), r4.v_lshlrev_b32_e32(v[10], 2, v[1]), r4.v_mov_b32_e32(v[11], 0)]
 
 def run_elementwise(name:str, op, n:int, base:int|None=None, inputs:tuple[np.ndarray, ...]=()) -> np.ndarray:
-  # base: the input is the bit pattern base+index (s_load from in0); otherwise in0..in2 are per-element inputs in v[2], v[4], v[5]
   out = Buffer(Device.DEFAULT, n * 4).ensure_allocated()
   ins = [gpu(np.array([base], np.uint32))] if base is not None else [gpu(x) for x in inputs]
   ins += [ins[0]] * (3 - len(ins))
@@ -47,7 +38,6 @@ def run_elementwise(name:str, op, n:int, base:int|None=None, inputs:tuple[np.nda
   return readback(out)
 
 def f32_delta(bits:np.ndarray, exact:np.ndarray) -> np.ndarray:
-  # hw minus correctly rounded, in ulps; +-127 marks anything further off, NaNs compare equal
   ref = exact.astype(np.float32).view(np.uint32).astype(np.int64)
   def ordered(x): return np.where(x & 0x80000000, -(x & 0x7FFFFFFF), x)
   d = ordered(bits.astype(np.int64)) - ordered(ref)
@@ -62,7 +52,8 @@ def unary_f32(name:str, inst, ranges:list[tuple[int, int]], exact) -> dict:
     x = (np.arange(n, dtype=np.uint64) + base).astype(np.uint32).view(np.float32).astype(np.float64)
     with np.errstate(all="ignore"): out[f"{name}_{base:08x}_{n}"] = f32_delta(bits, exact(x))
     d = out[f"{name}_{base:08x}_{n}"]
-    print(f"{name} 0x{base:08x}+{n}: {np.count_nonzero(d)} not correctly rounded, delta range [{d.min()}, {d.max()}] ({time.perf_counter()-st:.1f}s)", flush=True)
+    print(f"{name} 0x{base:08x}+{n}: {np.count_nonzero(d)} not correctly rounded, delta range [{d.min()}, {d.max()}] "
+          f"({time.perf_counter()-st:.1f}s)", flush=True)
   return out
 
 def mant_sweep(exponent:int, sign:int=0) -> tuple[int, int]: return ((sign << 31) | (exponent << 23), 1 << 23)
@@ -84,7 +75,6 @@ def probe_unary() -> dict:
   return res
 
 def f16_midpoint_cases(rng, n:int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-  # a*b+c lands within an f32 rounding of an f16 midpoint, where rounding once and rounding through f32 disagree
   h = rng.integers(0x0400, 0x7800, n).astype(np.uint16) | (rng.integers(0, 2, n).astype(np.uint16) << 15)
   hv = h.view(np.float16).astype(np.float64)
   mid = hv + np.copysign(np.spacing(np.abs(h.view(np.float16))).astype(np.float64) / 2, hv)
@@ -95,17 +85,17 @@ def f16_midpoint_cases(rng, n:int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def probe_fma() -> dict:
   rng, res, n = np.random.default_rng(SEED), {}, 1 << 18
-  # v_fma_f16: half random, half near f16 midpoints after the product
   a16 = rng.integers(0, 0x7C00, n).astype(np.uint16) | (rng.integers(0, 2, n).astype(np.uint16) << 15)
   b16 = rng.integers(0x3000, 0x4800, n).astype(np.uint16)
   c16 = rng.integers(0, 0x7C00, n).astype(np.uint16) | (rng.integers(0, 2, n).astype(np.uint16) << 15)
-  a16[n//2:] = rng.integers(0x3C00, 0x4400, n//2); b16[n//2:] = rng.integers(0x3C00, 0x4400, n//2)
+  a16[n//2:] = rng.integers(0x3C00, 0x4400, n//2)
+  b16[n//2:] = rng.integers(0x3C00, 0x4400, n//2)
   c16[n//2:] = rng.integers(0x0400, 0x1800, n//2)
   res["fma_f16"] = (run_elementwise("fma_f16", [r4.v_fma_f16(v[3], v[2], v[4], v[5])], n,
                                     inputs=(a16.astype(np.uint32), b16.astype(np.uint32), c16.astype(np.uint32))) & 0xFFFF).astype(np.uint16)
-  # v_fma_mixlo_f16 with three f32 sources: round once to f16, or through f32
   a, b, c = f16_midpoint_cases(rng, n // 2)
-  ra = rng.standard_normal(n // 2).astype(np.float32); rb = rng.standard_normal(n // 2).astype(np.float32)
+  ra = rng.standard_normal(n // 2).astype(np.float32)
+  rb = rng.standard_normal(n // 2).astype(np.float32)
   rc = rng.standard_normal(n // 2).astype(np.float32)
   fa, fb, fc = np.concatenate([a, ra]), np.concatenate([b, rb]), np.concatenate([c, rc])
   mix = r4.VOP3P(r4.VOP3POp.V_FMA_MIXLO_F16, vdst=v[3], src0=v[2], src1=v[4], src2=v[5], opsel=0, opsel_hi=0, opsel_hi2=0)
@@ -115,7 +105,6 @@ def probe_fma() -> dict:
   return res
 
 def wmma_inputs() -> np.ndarray:
-  # raw register file per case and lane: A v[0:3], B v[4:7], C v[8:15] as u32, so no layout assumption goes into the probe
   rng = np.random.default_rng(SEED + 1)
   cases = np.zeros((WMMA_CASES, 32, 16), np.uint32)
   for i in range(WMMA_CASES):
@@ -139,7 +128,8 @@ def probe_wmma() -> dict:
           *[r4.global_load_b128(vdst=v[4*j:4*j+3], vaddr=v[22:23], saddr=s[6:7], ioffset=16*j) for j in range(4)], r4.s_wait_loadcnt(simm16=0),
           r4.v_wmma_f32_16x16x16_f16(v[8:15], v[0:3], v[4:7], v[8:15]),
           r4.v_lshlrev_b32_e32(v[22], 5, v[20]),
-          r4.global_store_b128(vaddr=v[22:23], saddr=s[4:5], vsrc=v[8:11]), r4.global_store_b128(vaddr=v[22:23], saddr=s[4:5], vsrc=v[12:15], ioffset=16)]
+          r4.global_store_b128(vaddr=v[22:23], saddr=s[4:5], vsrc=v[8:11]),
+          r4.global_store_b128(vaddr=v[22:23], saddr=s[4:5], vsrc=v[12:15], ioffset=16)]
   launch("wmma_probe", body, WMMA_CASES, 32, [out, gpu(cases)])
   print(f"wmma: {WMMA_CASES} cases", flush=True)
   return {"wmma_f32_16x16x16_f16": readback(out).reshape(WMMA_CASES, 32, 8)}
@@ -157,7 +147,9 @@ def compare(a_path:str, b_path:str):
   a, b = np.load(a_path), np.load(b_path)
   print(f"{a_path}: {a['device']} {a['arch']}  vs  {b_path}: {b['device']} {b['arch']}")
   for k in sorted(set(a.files) - {"device", "arch"}):
-    if k not in b.files: print(f"{k}: missing in {b_path}"); continue
+    if k not in b.files:
+      print(f"{k}: missing in {b_path}")
+      continue
     x, y = a[k], b[k]
     if x.dtype == np.uint16:  # f16 results: NaNs with different payloads count as equal
       nan = ((x & 0x7C00) == 0x7C00) & ((x & 0x3FF) != 0) & ((y & 0x7C00) == 0x7C00) & ((y & 0x3FF) != 0)

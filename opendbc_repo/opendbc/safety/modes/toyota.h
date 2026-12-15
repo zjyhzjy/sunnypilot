@@ -58,10 +58,10 @@
   {.msg = {{0x101, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
 
 #define TOYOTA_PCM_CRUISE_2_ADDR_CHECK                                                                                                     \
-  {.msg = {{0x1D3, 0, 8, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .frequency = 33U}, { 0 }, { 0 }}},  \
+  {.msg = {{0x1D3, 0, 8, 33U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
 
 #define TOYOTA_DSU_CRUISE_ADDR_CHECK                                                                                                      \
-  {.msg = {{0x365, 0, 7, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .frequency = 5U, .ignore_frequency_check = true}, { 0 }, { 0 }}},  \
+  {.msg = {{0x365, 0, 7, 5U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},  \
 
 #define TOYOTA_GAS_INTERCEPTOR_ADDR_CHECK                                                   \
   {.msg = {{0x201, 0, 6, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
@@ -189,16 +189,24 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
   // sample speed
   if (msg_matches(msg, 0xaaU, 0U)) {
     int speed = 0;
+    bool moving = false;
     // sum 4 wheel speeds. conversion: raw * 0.01 - 67.67
     for (int i = 0; i < 8; i += 2) {
-      uint32_t wheel_speed = GET_BYTES_BE(msg, i, 2) & 0x7FFFU;
-      speed += (int)wheel_speed - 6767;
+      uint32_t wheel_speed_raw = GET_BYTES_BE(msg, i, 2) & 0x7FFFU;
+      int wheel_speed = (int)wheel_speed_raw - 6767;
+      speed += wheel_speed;
+      // moving if any wheel turns, either way, even when the speeds sum to zero
+      moving = moving || (wheel_speed != 0);
     }
-    // check that all wheel speeds are at zero value
-    safety.vehicle_moving = speed != 0;
+    safety.vehicle_moving = moving;
 
     UPDATE_VEHICLE_SPEED((float)speed / 4.0f * 0.01f * KPH_TO_MS);
   }
+}
+
+// true if both the smallest and largest recent samples are beyond +/-limit
+static bool toyota_torque_over_limit(const struct sample_t *sample, const int limit) {
+  return safety_max_limit_check(sample->min, limit, -limit) && safety_max_limit_check(sample->max, limit, -limit);
 }
 
 static bool toyota_tx_hook(const CANPacket_t *msg) {
@@ -323,13 +331,11 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
       }
 
       // check if we should wind down torque
-      int driver_torque = safety_min_int(safety_abs_int(safety.torque_driver.min), safety_abs_int(safety.torque_driver.max));
-      if ((driver_torque > TOYOTA_LTA_MAX_DRIVER_TORQUE) && (torque_wind_down != 0U)) {
+      if (toyota_torque_over_limit(&safety.torque_driver, TOYOTA_LTA_MAX_DRIVER_TORQUE) && (torque_wind_down != 0U)) {
         tx = false;
       }
 
-      int eps_torque = safety_min_int(safety_abs_int(safety.torque_meas.min), safety_abs_int(safety.torque_meas.max));
-      if ((eps_torque > TOYOTA_LTA_MAX_MEAS_TORQUE) && (torque_wind_down != 0U)) {
+      if (toyota_torque_over_limit(&safety.torque_meas, TOYOTA_LTA_MAX_MEAS_TORQUE) && (torque_wind_down != 0U)) {
         tx = false;
       }
     }

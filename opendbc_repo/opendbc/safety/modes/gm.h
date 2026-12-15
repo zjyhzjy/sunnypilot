@@ -20,6 +20,7 @@
 #define GM_NON_ACC_ADDR_CHECK \
   {.msg = {{0x3D1, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
 
+#define GM_BTN_UNPRESS 1U
 #define GM_BTN_RESUME 2U
 #define GM_BTN_SET 3U
 #define GM_BTN_CANCEL 6U
@@ -48,12 +49,12 @@ static void gm_rx_hook(const CANPacket_t *msg) {
     bool set = (button != GM_BTN_SET) && (safety.cruise_button_prev == GM_BTN_SET);
     bool res = (button == GM_BTN_RESUME) && (safety.cruise_button_prev != GM_BTN_RESUME);
     if (set || res) {
-      safety.controls_allowed = true;
+      enter_controls();
     }
 
     // exit controls on cancel press
     if (button == GM_BTN_CANCEL) {
-      safety.controls_allowed = false;
+      exit_controls();
     }
 
     safety.cruise_button_prev = button;

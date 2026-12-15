@@ -43,6 +43,7 @@ MSG_NAMES = {
   CRZ_CTRL: "CRZ_CTRL",
   CAM_LKAS: "CAM_LKAS",
   CAM_LANEINFO: "CAM_LANEINFO",
+  0x21f: "CRZ_EVENTS",
 }
 
 SESSION_PROG_DAT = bytes([0x02, 0x10, 0x02, 0, 0, 0, 0, 0])
@@ -155,10 +156,10 @@ def car_control_sp(handback=False, lead_d_rel=12.0, lead_v_rel=0.0, send_button=
 
 # CarState seeded without a bus
 
-def set_car_state(cs: CarState, out=None, *, body_hold=False, stock_radar_alive=False, stock_radar_gone=None,
+def set_car_state(cs: CarState, out=None, *, body_hold=False, friction_braking=False, stock_radar_alive=False, stock_radar_gone=None,
                   fsc_settled=True, radar_was_silenced=False, radar_session_refused=False,
-                  radar_bus_healthy=True, steer_undelivered=False,
-                  lkas_blocked=False, lkas_effective=0, steer_first_engage_hold=False, lkas_allowed_speed=True, lkas_rejected=0,
+                  radar_bus_healthy=True,
+                  lkas_blocked=False, lkas_effective=0, steer_startup_hold=False, lkas_allowed_speed=True, hud_fitted=True, lkas_rejected=0,
                   crz_btns_counter=0, hbc_request=False,
                   cancel_button=0, accel_button=0, decel_button=0,
                   tja_button=0, mrcc_button=0,
@@ -175,7 +176,9 @@ def set_car_state(cs: CarState, out=None, *, body_hold=False, stock_radar_alive=
   which is how a brake-dropout (raw low, filtered held) is staged.
   """
   cs.out = out if out is not None else car_state(**out_kwargs)
+  cs.eps_speed = cs.out.vEgoRaw
   cs.body_hold = body_hold
+  cs.friction_braking = friction_braking
   cs.cruise_enabled = cs.out.cruiseState.enabled if cruise_enabled is None else cruise_enabled
   cs.cruise_available = cs.out.cruiseState.available if cruise_available is None else cruise_available
   cs.stock_radar_seen = True
@@ -191,11 +194,11 @@ def set_car_state(cs: CarState, out=None, *, body_hold=False, stock_radar_alive=
   cs.fsc_settled_frames = FSC_SETTLE_FRAMES if fsc_settled else 0
   cs.radar_was_silenced = radar_was_silenced
   cs.radar_session_refused = radar_session_refused
-  cs.steer_undelivered = steer_undelivered
   cs.lkas_blocked = lkas_blocked
   cs.lkas_effective = lkas_effective
-  cs.steer_first_engage_hold = steer_first_engage_hold
+  cs.steer_startup_hold = steer_startup_hold
   cs.lkas_allowed_speed = lkas_allowed_speed
+  cs.hud_fitted = hud_fitted
   cs.lkas_rejected = lkas_rejected
   cs.crz_btns_counter = crz_btns_counter
   cs.hbc_request = hbc_request
@@ -303,6 +306,12 @@ def crz_ctrl_lead(dat) -> tuple[int, int]:
   """(RADAR_HAS_LEAD, RADAR_LEAD_RELATIVE_DISTANCE) from a CRZ_CTRL frame."""
   v = parse_frame(CRZ_CTRL, dat)
   return int(v["RADAR_HAS_LEAD"]), int(v["RADAR_LEAD_RELATIVE_DISTANCE"])
+
+
+def crz_ctrl_hands_off(dat) -> tuple[int, int]:
+  """(HANDS_OFF_STEERING, HANDS_ON_STEER_WARN) from a CRZ_CTRL frame."""
+  v = parse_frame(CRZ_CTRL, dat)
+  return int(v["HANDS_OFF_STEERING"]), int(v["HANDS_ON_STEER_WARN"])
 
 
 # fixtures
